@@ -3,7 +3,7 @@
 Эталонная реализация повторяет site/js/calculator.js (window.BondCalc).
 """
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 
 def years_to_maturity(mat_date: date, now: datetime) -> float:
@@ -58,6 +58,52 @@ def net_annual_pct(proceeds: float, cost: float, days: int) -> float:
     if cost <= 0 or days <= 0 or proceeds <= 0:
         raise ValueError
     return (pow(proceeds / cost, 365.25 / days) - 1) * 100
+
+
+def price_in_days(price_rub: float, face_value: float, days_total: int, days_horizon: int) -> float:
+    """Цена через days_horizon дней: линейное сближение к номиналу к погашению."""
+    if days_total <= 0:
+        return face_value
+    k = min(max(days_horizon, 0), days_total) / days_total
+    return face_value + (price_rub - face_value) * (1 - k)
+
+
+def coupon_schedule_from_bondization(rows, now, days_horizon: int):
+    """Реальный график купонов из bondization: coupondate — колонка 3, value — 9."""
+    out = []
+    for r in rows:
+        d, v = r[3], r[9]
+        if not d or v is None:
+            continue
+        days = (d - now).days
+        if 0 < days <= days_horizon:
+            out.append((days, v))
+    return sorted(out)
+
+
+def coupon_schedule_fallback(next_coupon, period_days: int, coupon_value: float,
+                             days_horizon: int, now):
+    """Резервный график: следующий купон и далее с шагом period_days."""
+    if not next_coupon or not period_days or not coupon_value:
+        return []
+    out = []
+    d = next_coupon
+    while d <= now + timedelta(days=days_horizon):
+        days = (d - now).days
+        if days > 0:
+            out.append((days, coupon_value))
+        d += timedelta(days=period_days)
+    return out
+
+
+def fv_payments(payments, rate_pct: float, days_horizon: int) -> float:
+    """Наращивание выплат до конца горизонта по простой ставке (проценты буллетом)."""
+    if days_horizon <= 0:
+        return 0.0
+    s = 0.0
+    for days, amount in payments:
+        s += amount * (1 + rate_pct / 100 * max(days_horizon - days, 0) / days_horizon)
+    return s
 
 
 def net_yield_xirr(cost, net_coupon, n_coupons, first_coupon_days, period_days, face_value, days_total, final_adj=0.0):
@@ -179,6 +225,38 @@ class TestFormulas(unittest.TestCase):
     def test_xirr_edges(self):
         self.assertIsNone(net_yield_xirr(0, 64.82, 28, 155, 182, 1000, 5070))
         self.assertIsNone(net_yield_xirr(839.43, 64.82, 0, 155, 182, 1000, 5070))
+
+
+class TestYearBlock(unittest.TestCase):
+    def test_price_in_days_linear(self):
+        # цена 50% от номинала 100; через половину срока — середина пути к номиналу
+        self.assertAlmostEqual(price_in_days(50, 100, 400, 200), 75.0, places=6)
+        # погашение раньше горизонта — цена = номинал (вся переоценка засчитана)
+        self.assertAlmostEqual(price_in_days(50, 100, 100, 365), 100.0, places=6)
+        # нулевой срок — сразу номинал
+        self.assertAlmostEqual(price_in_days(50, 100, 0, 365), 100.0, places=6)
+
+    def test_coupon_schedule_from_bondization(self):
+        now = date(2026, 12, 14)
+        row = lambda d: ["RU", "имя", 0, d, "rec", "start", 1000, 1000, "RUB", 35.4, 7.1, 35.4, "SU", "TQOB"]
+        rows = [row(date(2026, 12, 2)), row(date(2027, 6, 2)), row(date(2028, 6, 2))]
+        sched = coupon_schedule_from_bondization(rows, now, 365)
+        # прошёл только купон 2027-06-02 (выпавший в окне 365 дней)
+        self.assertEqual(len(sched), 1)
+        self.assertEqual(sched[0][1], 35.4)
+
+    def test_coupon_schedule_fallback(self):
+        sched = coupon_schedule_fallback(date(2026, 1, 1), 182, 64.82, 365, date(2025, 12, 1))
+        self.assertEqual(len(sched), 2)
+        self.assertEqual(sched[0][1], 64.82)
+
+    def test_fv_payments_zero_rate_is_sum(self):
+        self.assertAlmostEqual(fv_payments([(10, 64.82), (200, 64.82)], 0, 365), 129.64, places=6)
+
+    def test_fv_payments_accrues(self):
+        # 100 ₽ в день 0 при 15 % => 115 ₽; 100 ₽ на 365-й день — без наращивания
+        s = fv_payments([(0, 100), (365, 100)], 15, 365)
+        self.assertAlmostEqual(s, 215.0, places=6)
 
 
 if __name__ == "__main__":
