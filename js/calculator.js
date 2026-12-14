@@ -102,5 +102,58 @@ window.BondCalc = {
       if (pv(mid) > 0) lo = mid; else hi = mid;
     }
     return ((lo + hi) / 2) * 100;
+  },
+
+  /** Прогноз цены через daysHorizon дней: цена линейно сближается к номиналу
+   *  к дате погашения (daysTotal — дней от сегодня до погашения). Если бумага
+   *  погашается раньше горизонта — цена = номинал (переоценка засчитана вся). */
+  priceInDays: function (priceRub, faceValue, daysTotal, daysHorizon) {
+    if (!(daysTotal > 0)) return faceValue;
+    const k = Math.min(Math.max(daysHorizon, 0), daysTotal) / daysTotal;
+    return faceValue + (priceRub - faceValue) * (1 - k);
+  },
+
+  /** Реальный график купонов из bondization Мосбиржи: rows — строки секции
+   *  coupons, coupondate на позиции 3, value на позиции 9. Берём будущие
+   *  выплаты в окне daysHorizon от сегодня; возвращает [{days, amount}]. */
+  couponScheduleFromBondization: function (rows, nowMs, daysHorizon) {
+    const out = [];
+    if (!Array.isArray(rows)) return out;
+    for (const r of rows) {
+      const d = r[3], v = r[9];
+      if (!d || v === null || v === undefined) continue;
+      const ms = this.parseISO(d).getTime();
+      const days = Math.round((ms - nowMs) / this.DAY_MS);
+      if (days > 0 && days <= daysHorizon) out.push({ days: days, amount: v });
+    }
+    out.sort((a, b) => a.days - b.days);
+    return out;
+  },
+
+  /** Резервный график, если bondization недоступен: следующий купон и далее
+   *  с шагом periodDays, суммы равны COUPONVALUE. */
+  couponScheduleFallback: function (nextCouponISO, periodDays, couponValue, daysHorizon) {
+    const out = [];
+    if (!nextCouponISO || !periodDays || !couponValue) return out;
+    let ms = this.parseISO(nextCouponISO).getTime();
+    const now = Date.now();
+    while (ms <= now + daysHorizon * this.DAY_MS) {
+      const days = Math.round((ms - now) / this.DAY_MS);
+      if (days > 0) out.push({ days: days, amount: couponValue });
+      ms += periodDays * this.DAY_MS;
+    }
+    return out;
+  },
+
+  /** Наращивание выплат до конца горизонта по простой ставке ratePct:
+   *  выплата × (1 + r × (horizon − дней до выплаты) / horizon). При ratePct=0 —
+   *  просто сумма выплат ("проценты буллетом": процентный кусок в конце). */
+  fvPayments: function (payments, ratePct, daysHorizon) {
+    if (!(daysHorizon > 0)) return 0;
+    let s = 0;
+    for (const p of payments) {
+      s += p.amount * (1 + ratePct / 100 * Math.max(daysHorizon - p.days, 0) / daysHorizon);
+    }
+    return s;
   }
 };
