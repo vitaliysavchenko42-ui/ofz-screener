@@ -14,7 +14,10 @@ const state = {
   groups: { short: false, mid: false, long: false },
   calcGroups: { short: false, mid: false, long: false },
   calcSecid: null,
-  bondFilters: { "26238": false, "26254": false }
+  bondFilters: { "26238": false, "26254": false },
+  // Кэш реального графика купонов (bondization Мосбиржи) по secid.
+  couponsCache: {},
+  couponsLoading: {}
 };
 
 const COLUMNS = [
@@ -93,6 +96,8 @@ function applyControls() {
 }
 
 async function loadData() {
+  // Кэш купонов сбрасываем: «Обновить» должно освежить и графики выплат.
+  state.couponsCache = {};
   const status = document.getElementById("table-status");
   status.textContent = "Загружаю данные Мосбиржи…";
   try {
@@ -326,9 +331,7 @@ function renderCalc() {
   const proceeds = p.qty * b.faceValue + c.net;
   const gain = proceeds - p.cost;
 
-  const item = (label, value, accent) =>
-    '<div class="result"><div class="label">' + label + '</div><div class="value' +
-    (accent ? " accent" : "") + '">' + value + "</div></div>";
+  const item = resultItem;
 
   const couponRow = isIis
     ? item("Купоны без удержания (налог — только при закрытии счёта)", fmtRub(c.gross))
@@ -357,6 +360,120 @@ function renderCalc() {
     item("Итог к погашению", fmtRub(proceeds), true) +
     item("Чистая доходность", fmt(net, 2) + " % годовых", true) +
     "</div>";
+
+  renderYearBlock(b, p, tax, isIis);
+  ensureCoupons(b.secid);
+}
+
+/** Готовит карточку результата (используется и в основном блоке, и в годовом). */
+function resultItem(label, value, accent) {
+  return '<div class="result"><div class="label">' + label + '</div><div class="value' +
+    (accent ? " accent" : "") + '">' + value + '</div></div>';
+}
+
+// ===== Годовой блок: выплаты, переоценка и реинвест на вложенную сумму =====
+
+const SCEN_RATES = [0, 5, 10, 13, 15, 18, 20, 25];
+
+function couponsUrl(secid) {
+  return "https://iss.moex.com/iss/securities/" + secid + "/bondization.json" +
+    "?iss.meta=off&iss.only=coupons&limit=unlimited";
+}
+
+/** Загружает график купонов выбранной бумаги один раз за сессию (кэш в state).
+ *  Если bondization недоступен — cached.real = false, работает резервный график. */
+function ensureCoupons(secid) {
+  if (state.couponsCache[secid] || state.couponsLoading[secid]) return;
+  state.couponsLoading[secid] = true;
+  fetch(couponsUrl(secid))
+    .then(r => r.ok ? r.json() : null)
+    .then(data => {
+      const rows = data && data.coupons && Array.isArray(data.coupons.data)
+        ? data.coupons.data : [];
+      state.couponsCache[secid] = { rows: rows, real: rows.length > 0 };
+      delete state.couponsLoading[secid];
+      renderCalc();
+    })
+    .catch(() => {
+      state.couponsCache[secid] = { rows: [], real: false };
+      delete state.couponsLoading[secid];
+      renderCalc();
+    });
+}
+
+function renderYearBlock(b, p, taxPct, isIis) {
+  const box = document.getElementById("calc-year");
+  if (!box) return;
+  if (!p.qty) {
+    box.innerHTML = '<p class="note">Сумма меньше цены лота — увеличьте вложенную сумму, чтобы увидеть годовой расчёт.</p>';
+    return;
+  }
+  const cached = state.couponsCache[b.secid];
+  if (!cached) {
+    box.innerHTML = '<p class="note">Загружаю график купонов Мосбиржи…</p>';
+    return;
+  }
+  const nowMs = Date.now();
+  const daysTotal = Math.max(Math.round(B.yearsToMaturity(b.matDate) * B.YEAR_DAYS), 0);
+  const schedule = cached.real
+    ? B.couponScheduleFromBondization(cached.rows, nowMs, 365)
+    : B.couponScheduleFallback(b.nextCoupon, b.couponPeriod, b.couponValue, 365);
+  const schedNote = cached.real ? "реальные даты Мосбиржи" : "оценка по периоду купона";
+  const netK = isIis ? 1 : (1 - taxPct / 100);
+
+  // Выплаты за 6 месяцев — по реальным датам купонов.
+  const pay6 = schedule.filter(x => x.days <= 182);
+  const pay6Net = pay6.reduce((s, x) => s + x.amount, 0) * p.qty * netK;
+  const yearNet = schedule.reduce((s, x) => s + x.amount, 0) * p.qty * netK;
+
+  // Переоценка за год: цена линейно сближается к номиналу к дате погашения.
+  const priceAfterYear = B.priceInDays(b.priceRub, b.faceValue, daysTotal, 365);
+  const revalYear = p.qty * (priceAfterYear - b.priceRub);
+  const cost = p.cost;
+  const nkdTotal = p.qty * b.accruedInt;
+
+  const gainYear = yearNet - nkdTotal + revalYear;
+  const realPct = cost > 0 ? gainYear / cost * 100 : null;
+  const monthly = gainYear / 12;
+
+  const scenRows = SCEN_RATES.map(r => {
+    const payList = schedule.map(x => ({ days: x.days, amount: x.amount * p.qty * netK }));
+    const fv = B.fvPayments(payList, r, 365);
+    const gainR = fv - nkdTotal + revalYear;
+    return {
+      r: r, fv: fv, gain: gainR, total: cost + gainR,
+      pct: cost > 0 ? gainR / cost * 100 : null
+    };
+  });
+
+  box.innerHTML = '<h3>Год на вложенную сумму</h3>' +
+    '<div class="results">' +
+      resultItem("Вложено (бумаги + НКД)", fmtRub(cost)) +
+      resultItem("Выплаты за 6 мес (после налога) · " + schedNote,
+        fmtRub(pay6Net) + " · " + pay6.length + " выпл.") +
+      resultItem("Выплата в месяц (условно, за 6 мес)", fmtRub(pay6Net / 6)) +
+      resultItem("Купоны за год (после налога)", fmtRub(yearNet)) +
+      resultItem("Переоценка за год (цена → номинал, прогноз)",
+        (revalYear >= 0 ? "+ " : "− ") + fmtRub(Math.abs(revalYear))) +
+      resultItem("Доход за год (купоные − НКД + переоценка)",
+        (gainYear >= 0 ? "+ " : "− ") + fmtRub(Math.abs(gainYear)), true) +
+      resultItem("Итого на счёте через год (вложено + доход)", fmtRub(cost + gainYear), true) +
+      resultItem("В месяц с учётом переоценки (доход за год / 12)", fmtRub(monthly)) +
+      resultItem("Реальный % за год (доход / вложено)", fmt(realPct, 2) + " % годовых", true) +
+    '</div>' +
+    '<div class="scen-title">Проценты буллетом — реинвест выплат под ставку до конца года</div>' +
+    '<div class="scen-wrap"><table class="scen"><thead><tr>' +
+      '<th>Ставка</th><th>Выплаты с процентами</th><th>Доход за год</th><th>Итого на счёте</th><th>Реальный % годовых</th>' +
+    '</tr></thead><tbody>' +
+      scenRows.map(x => '<tr>' +
+        '<td class="rate" data-l="Реинвест под">' + x.r + ' %</td>' +
+        '<td class="num" data-l="Выплаты с процентами">' + fmtRub(x.fv) + '</td>' +
+        '<td class="num" data-l="Доход за год">' + (x.gain >= 0 ? "+ " : "− ") + fmtRub(Math.abs(x.gain)) + '</td>' +
+        '<td class="num" data-l="Итого на счёте">' + fmtRub(x.total) + '</td>' +
+        '<td class="num ' + heat(x.pct) + '" data-l="Реальный % годовых">' + fmt(x.pct, 2) + '</td>' +
+      '</tr>').join("") +
+    '</tbody></table></div>' +
+    '<p class="note">Процентная строка 0 % — просто сумма выплат без реинвеста. Проценты начисляются с даты выплаты до конца года (простая ставка); налог считается с купонов, проценты на реинвест в расчёте не облагаются. Переоценка — прогноз: цена линейно сближается к номиналу к дате погашения; если бумага погашается внутри года, засчитывается вся переоценка.</p>';
 }
 
 function switchTab(name) {
